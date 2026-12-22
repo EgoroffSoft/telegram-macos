@@ -120,7 +120,10 @@ def counted(path):
 
 def repo_path(root, path):
     absolute = path if os.path.isabs(path) else os.path.join(root, path)
-    relative = os.path.relpath(os.path.normpath(absolute), root).replace(os.sep, "/")
+    try:
+        relative = os.path.relpath(os.path.normpath(absolute), root).replace(os.sep, "/")
+    except ValueError:
+        return None
     if relative == ".." or relative.startswith("../"):
         return None
     return relative
@@ -144,7 +147,7 @@ def candidate_files(root, paths=None):
     if paths is None:
         command += ["--"] + [r + "*.swift" for r in SWIFT_ROOTS] + [":!" + e for e in EXCLUDED]
         return grep_files(command)
-    selected = selected_paths(root, paths)
+    selected = [":(literal)" + path for path in selected_paths(root, paths)]
     return grep_files(command + ["--"], selected) if selected else []
 
 

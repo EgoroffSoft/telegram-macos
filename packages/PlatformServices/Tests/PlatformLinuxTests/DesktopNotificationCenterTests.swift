@@ -54,10 +54,39 @@ final class DesktopNotificationCenterTests: XCTestCase {
         post("m1")
         XCTAssertEqual(pending(), ["m1/1"])
         center.removePending(identifiers: ["m1"])
+        XCTAssertEqual(results, ["m1 cancelled"])
+        center.removePending(identifiers: ["m1"])
         daemon.answer(0)
         XCTAssertEqual(daemon.shown, [:])
         XCTAssertEqual(delivered() + pending(), [])
         XCTAssertEqual(delegate.log, [])
+        XCTAssertEqual(results, ["m1 cancelled"])
+    }
+
+    func testRemovalCancelsAllInFlightPostsAndPreservesRepost() {
+        daemon.holdsReplies = true
+        post("m1", title: "first")
+        post("m1", title: "second")
+        center.removePending(identifiers: ["m1"])
+        XCTAssertEqual(results, ["m1 cancelled", "m1 cancelled"])
+        post("m1", title: "third")
+        daemon.answer(0)
+        daemon.answer(1)
+        daemon.answer(2)
+        XCTAssertEqual(results, ["m1 cancelled", "m1 cancelled", "m1 ok"])
+        XCTAssertEqual(daemon.shown, [3: "third"])
+        XCTAssertEqual(delivered(), ["m1/1"])
+        XCTAssertEqual(delegate.log, ["delivered m1/1"])
+    }
+
+    func testRemovalBeforeRejectionDoesNotCompleteTwice() {
+        daemon.holdsReplies = true
+        daemon.rejects = true
+        post("m1")
+        center.removePending(identifiers: ["m1"])
+        daemon.answer(0)
+        XCTAssertEqual(results, ["m1 cancelled"])
+        XCTAssertEqual(delivered() + pending(), [])
     }
 
     func testAcknowledgementsOutOfOrderLeaveOneAlert() {
@@ -151,6 +180,29 @@ final class DesktopNotificationCenterTests: XCTestCase {
         daemon.emit(.closed(1))
         XCTAssertEqual(delivered(), [])
         XCTAssertEqual(delegate.log, ["delivered m1/1"])
+    }
+
+    func testClosingAReplacementBeforeItsAcknowledgementKeepsItClosed() {
+        post("m1")
+        daemon.holdsReplies = true
+        post("m1", title: "updated")
+        XCTAssertEqual(daemon.shown, [1: "updated"])
+        daemon.close(id: 1)
+        daemon.answer(0)
+        XCTAssertEqual(delivered() + pending(), [])
+        daemon.emit(.invoked(1, action: "default"))
+        XCTAssertEqual(delegate.log, ["delivered m1/1", "delivered m1/1"])
+    }
+
+    func testStaleAcknowledgementCannotReopenAClosedReplacement() {
+        post("m1")
+        daemon.holdsReplies = true
+        post("m1", title: "second")
+        post("m1", title: "third")
+        daemon.close(id: 1)
+        daemon.answer(0)
+        daemon.answer(1)
+        XCTAssertEqual(delivered() + pending(), [])
     }
 
     func testReleasingTheCenterStopsObserving() {
@@ -247,7 +299,12 @@ private final class FakeDaemon: DesktopNotificationBus {
 
     func notify(_ call: DesktopNotificationCall, replaces: UInt32, reply: @escaping (UInt32?) -> Void) {
         calls.append(call)
-        guard !rejects else { return reply(nil) }
+        if rejects {
+            guard holdsReplies else { return reply(nil) }
+            answers[heldAnswers] = { reply(nil) }
+            heldAnswers += 1
+            return
+        }
         var id = replaces
         if shown[replaces] == nil {
             lastID += 1

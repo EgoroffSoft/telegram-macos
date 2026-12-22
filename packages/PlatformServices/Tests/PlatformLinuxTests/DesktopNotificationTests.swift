@@ -66,7 +66,7 @@ final class DesktopNotificationTests: XCTestCase {
     func testRemovalBeforeDeliveryClosesTheLateNotification() {
         var log = Log(capabilities: full)
         log.post("m1")
-        log.store.removePending(identifiers: ["m1"])
+        XCTAssertEqual(log.store.removePending(identifiers: ["m1"]), [1])
         XCTAssertEqual(log.pending, [])
         log.acknowledge(1, id: 30)
         XCTAssertEqual(log.commands.last, "close 30")
@@ -161,6 +161,21 @@ final class DesktopNotificationTests: XCTestCase {
         log.acknowledge(2, id: 2)
         XCTAssertEqual(log.events, ["delivered m1/1", "delivered m2/1"])
         XCTAssertEqual(log.delivered + log.pending, [])
+    }
+
+    func testClosingTheOldIDKeepsAReplacementWithANewID() {
+        var log = Log(capabilities: full)
+        log.post("m1")
+        log.acknowledge(1, id: 30)
+        log.post("m1")
+        log.store.closed(id: 30)
+        log.acknowledge(2, id: 31)
+        XCTAssertEqual(log.delivered, ["m1/1"])
+        log.post("m1")
+        XCTAssertEqual(log.commands.last, "notify 3 replaces 31")
+        log.store.closed(id: 31)
+        log.post("m1")
+        XCTAssertEqual(log.commands.last, "notify 4 replaces 0")
     }
 
     func testAFailedPostLeavesNoRecord() {
