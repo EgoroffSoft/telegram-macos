@@ -1,0 +1,73 @@
+name: Check clean Linux packages at Loom 38a246a
+on:
+  push:
+    branches: [codex/verify-729-38a246a]
+permissions:
+  contents: read
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [ChatHistoryPosition, Loom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PACKAGE: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: abe42343b7c292f12df935e52d06085594c3c9a6
+          persist-credentials: false
+      - name: Confirm the clean upstream checkout and pinned Loom
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "abe42343b7c292f12df935e52d06085594c3c9a6"
+          git -c submodule.packages/Loom.url=https://github.com/TelegramMessenger/Loom.git submodule update --init --depth 1 -- packages/Loom
+          git -C packages/Loom rev-parse HEAD
+          test "$(git -C packages/Loom rev-parse HEAD)" = "38a246add08f1fa8792afd3b32c47bccfdc90476"
+          test -z "$(git status --porcelain)"
+          test -z "$(git -C packages/Loom status --porcelain)"
+          swift --version
+          uname -m
+          cat /etc/os-release
+      - name: Build
+        run: swift build --package-path "packages/$PACKAGE" --jobs 3
+      - name: Run the complete portable suite
+        run: swift test --package-path "packages/$PACKAGE" --jobs 3
+      - name: Recheck the previously failing layout seed
+        if: ${{ !cancelled() && matrix.package == 'Loom' }}
+        env:
+          RELAYOUT_FUZZ_FIRST: '93'
+          RELAYOUT_FUZZ_SEEDS: '1'
+          RELAYOUT_FUZZ_STEPS: '3'
+        run: swift test --package-path packages/Loom --jobs 3 --filter RelayoutFuzzTests.testRandomTreesAndEditsLayOutLikeAFreshRuntime
+      - name: Confirm no tracked sources changed
+        if: ${{ !cancelled() }}
+        run: |
+          git diff --exit-code HEAD
+          git -C packages/Loom diff --exit-code HEAD
+  exit-codes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions: {}
+    steps:
+      - name: Verify that build and test failures return nonzero in a disposable package
+        run: |
+          swift --version
+          work="$(mktemp -d)"
+          cd "$work"
+          swift package init --type library --name FailureProbe
+          echo '#error("Deliberate compile failure")' > Sources/FailureProbe/CompileFailure.swift
+          if swift build --jobs 3 > build.log 2>&1; then exit 1; else echo "Build exit code $?"; fi
+          grep -m1 'error: Deliberate compile failure' build.log
+          echo 'let value = 1' > Sources/FailureProbe/CompileFailure.swift
+          cat > Tests/FailureProbeTests/SampleFailure.swift <<'SWIFT'
+          import XCTest
+          final class FailureCase: XCTestCase {
+              func testExpectedFailure() { XCTFail("Deliberate test failure") }
+          }
+          SWIFT
+          if swift test --jobs 3 > test.log 2>&1; then exit 1; else echo "Test exit code $?"; fi
+          grep -m1 'XCTFail failed.*Deliberate test failure' test.log
