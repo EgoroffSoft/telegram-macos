@@ -1,0 +1,173 @@
+name: Check PR 1589 on Linux and macOS
+on:
+  push:
+    branches: [codex/check-pr-1589]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm the tested PR revision
+        run: |
+          git rev-parse HEAD^
+          git diff --exit-code HEAD^ HEAD -- packages tools
+          swift --version
+      - name: Build and test PreviewRanges
+        run: |
+          swift build --package-path packages/ChatModeTypes --target PreviewRanges
+          swift test --package-path packages/ChatModeTypes
+      - name: Build and test HeaderStackFacts
+        run: |
+          swift build --package-path packages/ChatHeaderPanels --target HeaderStackFacts
+          swift test --package-path packages/ChatHeaderPanels
+      - name: Check both branches of skin verification
+        run: python3 -B -m unittest discover -s tools/tests -p test_agent_tools.py -k skin_gates -v
+  callers:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check the revision and parse both full callers
+        run: |
+          git rev-parse HEAD^
+          git diff --exit-code HEAD^ HEAD -- packages tools
+          sw_vers
+          xcodebuild -version
+          swift --version
+          swiftc -frontend -parse packages/ChatModeTypes/Sources/ChatModeTypes/MessageTextUtils/ChatTextSpansPreview.swift packages/ChatHeaderPanels/Sources/ChatHeaderPanels/ChatHeaderDocumentLayout.swift
+      - name: Get the pinned Loom sources
+        run: |
+          git -c submodule.packages/Loom.url=https://github.com/TelegramMessenger/Loom.git submodule update --init --depth 1 -- packages/Loom
+          git -C packages/Loom rev-parse HEAD
+      - name: Isolate the stack, deletion and remapping code from the app
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          root = Path("packages")
+          package = root / "CheckMacCallers"
+          package.mkdir()
+          mode = root / "ChatModeTypes"
+          panels = root / "ChatHeaderPanels"
+          for source, target in [(mode, "PreviewRanges"), (panels, "HeaderStackFacts")]:
+              for layer, name in [("Sources", target), ("Tests", target + "Tests")]:
+                  shutil.copytree(source / layer / name, package / layer / name)
+          version = (mode / "Package.swift").read_text().splitlines()[0]
+          (package / "Package.swift").write_text(version + """
+          import PackageDescription
+          let package = Package(
+              name: "CheckMacCallers",
+              platforms: [.macOS(.v12)],
+              dependencies: [.package(path: "../Loom")],
+              targets: [
+                  .target(name: "PreviewRanges"),
+                  .testTarget(name: "PreviewRangesTests", dependencies: ["PreviewRanges"]),
+                  .target(name: "HeaderStackFacts"),
+                  .testTarget(name: "HeaderStackFactsTests", dependencies: ["HeaderStackFacts"]),
+                  .target(name: "ChatHeaderPanels", dependencies: ["HeaderStackFacts", .product(name: "LoomCore", package: "Loom")]),
+                  .testTarget(name: "ChatHeaderPanelsTests", dependencies: ["ChatHeaderPanels", .product(name: "LoomCore", package: "Loom")]),
+                  .testTarget(name: "PreviewCallerTests", dependencies: ["PreviewRanges", .product(name: "LoomCore", package: "Loom")])
+              ]
+          )
+          """)
+
+          def part(text, start, end):
+              first = text.index(start)
+              return text[first:text.index(end, first)]
+
+          def write(path, source):
+              dest = package / path
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_text(source)
+              print(path, len(source.splitlines()), "lines")
+
+          header = (panels / "Sources/ChatHeaderPanels/ChatHeaderDocumentLayout.swift").read_text()
+          colors = (root / "Strings/Sources/Colors/Colors.swift").read_text()
+          border = next(line for line in colors.splitlines() if "static var borderSize:" in line)
+          write("Sources/ChatHeaderPanels/Stack.swift",
+                "import Foundation\nimport HeaderStackFacts\nimport LoomCore\nextension CGFloat {\n" + border + "\n}\n" +
+                part(header, "typealias ChatHeaderDocumentSlot", "struct ChatHeaderDocumentInline"))
+          test = "Tests/ChatHeaderPanelsTests/ChatHeaderDocumentStackTests.swift"
+          write(test, (panels / test).read_text())
+
+          text = mode / "Sources/ChatModeTypes/MessageTextUtils"
+          spans = (text / "ChatTextSpans.swift").read_text()
+          preview = (text / "ChatTextSpansPreview.swift").read_text()
+          blocks = (text / "ChatTextSpansBlocks.swift").read_text()
+          write("Tests/PreviewCallerTests/PreviewCallerTests.swift", """
+          import Foundation
+          import LoomCore
+          import PreviewRanges
+          import XCTest
+
+          struct ChatTextSpans {
+              var spans: LoomParsedSpans
+              var links: [Link] = []
+              var marks: [(range: NSRange, mark: String)] = []
+              var emojis: [Emoji] = []
+              struct Emoji {
+                  var range: NSRange
+          """ + part(spans, "        func moved(to range:", "    public enum EmojiSource")
+              + part(spans, "    public struct Link {", "    public enum Mark {")
+              + part(spans, "    public var string: String", "    public var hasStyles:")
+              + part(preview, "    public func deleting(", "    public func overlaying(")
+              + part(blocks, "    func remapped(to substring:", "    public func quotedParagraph(") + """
+          }
+          final class PreviewCallerTests: XCTestCase {
+              func testComposedEmojiAndRTLLink() {
+                  let text = "A👩🏽‍💻שלום"
+                  let emoji = (text as NSString).range(of: "👩🏽‍💻")
+                  let rtl = (text as NSString).range(of: "שלום")
+                  let run = LoomRun(location: rtl.location, length: rtl.length)
+                  var source = ChatTextSpans(spans: LoomParsedSpans(LoomRichText(string: text, runs: [run])))
+                  source.emojis = [.init(range: emoji)]
+                  source.links = [.init(range: rtl, value: "kept")]
+                  source.marks = [(emoji, "drop"), (NSRange(location: rtl.location, length: .max), "keep")]
+                  let result = source.deleting(emoji)
+                  let expected = NSRange(location: 1, length: 4)
+                  XCTAssertEqual(result.string, "Aשלום")
+                  XCTAssertEqual(result.links.map { $0.range }, [expected])
+                  XCTAssertEqual(result.links.first?.value as? String, "kept")
+                  XCTAssertEqual(result.marks.map { $0.range }, [expected])
+                  XCTAssertEqual(result.spans.rich.runs.map { $0.range }, [expected])
+                  XCTAssertTrue(result.emojis.isEmpty)
+              }
+
+              func testDeletionPastEndAndSplitSurrogate() {
+                  let source = ChatTextSpans(spans: LoomParsedSpans(plain: "AB😀"))
+                  XCTAssertEqual(source.deleting(NSRange(location: 2, length: .max)).string, "AB")
+                  XCTAssertEqual(source.deleting(NSRange(location: 2, length: 1)).string, "AB😀")
+                  XCTAssertEqual(source.deleting(NSRange(location: NSNotFound, length: 1)).string, "AB😀")
+              }
+          }
+          """)
+          PY
+      - name: Compile and run the isolated callers and portable tests with LoomCore
+        run: swift test --package-path packages/CheckMacCallers --jobs 3
+  paths:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test Downloads, portal file associations and thumbnails
+        run: |
+          git rev-parse HEAD^
+          git diff --exit-code HEAD^ HEAD -- packages tools
+          swift --version
+          swift test --package-path packages/PlatformServices --filter 'PortalWorkspaceTests|LinuxFileThumbnailsTests|DownloadDirectoryTests'
