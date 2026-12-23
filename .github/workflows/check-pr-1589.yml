@@ -1,141 +1,147 @@
-name: Check PR 1589 callers and file links on Intel macOS
+name: Test three theme images from PR 1589 with LoomUI on macOS
 on:
   push:
     branches: [codex/check-pr-1589]
 permissions:
   contents: read
 jobs:
-  intel:
+  images:
     runs-on: macos-26-intel
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 3
-      - name: Check the revision and parse both full callers
+          fetch-depth: 4
+      - name: Confirm the PR revision
         run: |
-          git rev-parse HEAD~2
-          test "$(git rev-parse HEAD~2)" = "c69090428fc5d7ef9017a171a6624bf6f768a072"
-          git diff --exit-code HEAD~2 HEAD -- packages tools
+          test "$(git rev-parse HEAD~3)" = "c69090428fc5d7ef9017a171a6624bf6f768a072"
+          git diff --exit-code HEAD~3 HEAD -- packages tools
           sw_vers
           xcodebuild -version
           swift --version
-          swiftc -frontend -parse packages/ChatModeTypes/Sources/ChatModeTypes/MessageTextUtils/ChatTextSpansPreview.swift packages/ChatHeaderPanels/Sources/ChatHeaderPanels/ChatHeaderDocumentLayout.swift
-      - name: Get the pinned Loom sources
+      - name: Get pinned LoomUI
         run: |
           git -c submodule.packages/Loom.url=https://github.com/TelegramMessenger/Loom.git submodule update --init --depth 1 -- packages/Loom
           git -C packages/Loom rev-parse HEAD
-      - name: Isolate the stack, deletion and remapping code from the app
+      - name: Isolate image setup from the three test files
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import shutil
-          root = Path("packages")
-          package = root / "CheckMacCallers"
-          package.mkdir()
-          mode = root / "ChatModeTypes"
-          panels = root / "ChatHeaderPanels"
-          for source, target in [(mode, "PreviewRanges"), (panels, "HeaderStackFacts")]:
-              for layer, name in [("Sources", target), ("Tests", target + "Tests")]:
-                  shutil.copytree(source / layer / name, package / layer / name)
-          version = (mode / "Package.swift").read_text().splitlines()[0]
+          src = Path("packages")
+          package = src / "ThemeImageChecks"
+          tests = package / "Tests/ThemeImageChecks"
+          tests.mkdir(parents=True)
+          version = (src / "ChatModeTypes/Package.swift").read_text().splitlines()[0]
           (package / "Package.swift").write_text(version + """
           import PackageDescription
+
           let package = Package(
-              name: "CheckMacCallers",
+              name: "ThemeImageChecks",
               platforms: [.macOS(.v12)],
-              dependencies: [.package(path: "../Loom")],
+              dependencies: [.package(path: "../Loom"), .package(path: "../PlatformServices"), .package(path: "../Strings")],
               targets: [
-                  .target(name: "PreviewRanges"),
-                  .testTarget(name: "PreviewRangesTests", dependencies: ["PreviewRanges"]),
-                  .target(name: "HeaderStackFacts"),
-                  .testTarget(name: "HeaderStackFactsTests", dependencies: ["HeaderStackFacts"]),
-                  .target(name: "ChatHeaderPanels", dependencies: ["HeaderStackFacts", .product(name: "LoomCore", package: "Loom")]),
-                  .testTarget(name: "ChatHeaderPanelsTests", dependencies: ["ChatHeaderPanels", .product(name: "LoomCore", package: "Loom")]),
-                  .testTarget(name: "PreviewCallerTests", dependencies: ["PreviewRanges", .product(name: "LoomCore", package: "Loom")])
+                  .testTarget(name: "ThemeImageChecks", dependencies: [
+                      .product(name: "LoomUI", package: "Loom"),
+                      .product(name: "PlatformServices", package: "PlatformServices"),
+                      .product(name: "Colors", package: "Strings")
+                  ])
               ]
           )
           """)
 
-          def part(text, start, end):
-              first = text.index(start)
-              return text[first:text.index(end, first)]
+          def section(text, start, end):
+              assert text.count(start) == 1, start
+              pos = text.index(start)
+              return text[pos:text.index(end, pos)]
 
-          def write(path, source):
-              dest = package / path
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              dest.write_text(source)
-              print(path, len(source.splitlines()), "lines")
-
-          header = (panels / "Sources/ChatHeaderPanels/ChatHeaderDocumentLayout.swift").read_text()
-          colors = (root / "Strings/Sources/Colors/Colors.swift").read_text()
-          border = next(line for line in colors.splitlines() if "static var borderSize:" in line)
-          write("Sources/ChatHeaderPanels/Stack.swift",
-                "import Foundation\nimport HeaderStackFacts\nimport LoomCore\nextension CGFloat {\n" + border + "\n}\n" +
-                part(header, "typealias ChatHeaderDocumentSlot", "struct ChatHeaderDocumentInline"))
-          test = "Tests/ChatHeaderPanelsTests/ChatHeaderDocumentStackTests.swift"
-          write(test, (panels / test).read_text())
-
-          text = mode / "Sources/ChatModeTypes/MessageTextUtils"
-          spans = (text / "ChatTextSpans.swift").read_text()
-          preview = (text / "ChatTextSpansPreview.swift").read_text()
-          blocks = (text / "ChatTextSpansBlocks.swift").read_text()
-          write("Tests/PreviewCallerTests/PreviewCallerTests.swift", """
+          geometry = (src / "FoundationUtils/Sources/FoundationUtils/Geometry.swift").read_text()
+          bounds = section(geometry, "    var bounds: CGRect {", "\n}")
+          formatting = (src / "ChatModeTypes/Tests/ChatModeTypesTests/MessageDateFormatting/FormattingGoldenTests.swift").read_text()
+          pixel = section(formatting, "        let pixel = ", "        TelegramThemeHooks.install")
+          wrapped = section(formatting, "LoomImage(pixel,", " }, icons: ")
+          moderation = (src / "PeerModerationUI/Tests/PeerModerationUITests/PeerModerationTestTheme.swift").read_text()
+          icon = section(moderation, "        let bounds = ", "    }()")
+          presentation = (src / "TelegramTheme/Tests/TelegramThemeTests/ChatPresentationTests.swift").read_text()
+          shape = section(presentation, "        let shape =", "        var requests:")
+          (tests / "Images.swift").write_text("""
           import Foundation
-          import LoomCore
-          import PreviewRanges
+          import LoomUI
+          import PlatformServices
+          import Colors
           import XCTest
 
-          struct ChatTextSpans {
-              var spans: LoomParsedSpans
-              var links: [Link] = []
-              var marks: [(range: NSRange, mark: String)] = []
-              var emojis: [Emoji] = []
-              struct Emoji {
-                  var range: NSRange
-          """ + part(spans, "        func moved(to range:", "    public enum EmojiSource")
-              + part(spans, "    public struct Link {", "    public enum Mark {")
-              + part(spans, "    public var string: String", "    public var hasStyles:")
-              + part(preview, "    public func deleting(", "    public func overlaying(")
-              + part(blocks, "    func remapped(to substring:", "    public func quotedParagraph(") + """
+          extension CGSize {
+          """ + bounds + """
           }
-          final class PreviewCallerTests: XCTestCase {
-              func testComposedEmojiAndRTLLink() {
-                  let text = "A👩🏽‍💻שלום"
-                  let emoji = (text as NSString).range(of: "👩🏽‍💻")
-                  let rtl = (text as NSString).range(of: "שלום")
-                  let run = LoomRun(location: rtl.location, length: rtl.length)
-                  var source = ChatTextSpans(spans: LoomParsedSpans(LoomRichText(string: text, runs: [run])))
-                  source.emojis = [.init(range: emoji)]
-                  source.links = [.init(range: rtl, value: "kept")]
-                  source.marks = [(emoji, "drop"), (NSRange(location: rtl.location, length: .max), "keep")]
-                  let result = source.deleting(emoji)
-                  let expected = NSRange(location: 1, length: 4)
-                  XCTAssertEqual(result.string, "Aשלום")
-                  XCTAssertEqual(result.links.map { $0.range }, [expected])
-                  XCTAssertEqual(result.links.first?.value as? String, "kept")
-                  XCTAssertEqual(result.marks.map { $0.range }, [expected])
-                  XCTAssertEqual(result.spans.rich.runs.map { $0.range }, [expected])
-                  XCTAssertTrue(result.emojis.isEmpty)
+
+          final class ThemeImageChecks: XCTestCase {
+              func testTransparentFormattingPixel() throws {
+          """ + pixel + "        let asset = " + wrapped + """
+
+                  XCTAssertEqual(asset.size, CGSize(width: 1, height: 1))
+                  let data = try XCTUnwrap(pixel.dataProvider?.data as Data?)
+                  XCTAssertEqual(Array(data.prefix(4)), [0, 0, 0, 0])
               }
 
-              func testDeletionPastEndAndSplitSurrogate() {
-                  let source = ChatTextSpans(spans: LoomParsedSpans(plain: "AB😀"))
-                  XCTAssertEqual(source.deleting(NSRange(location: 2, length: .max)).string, "AB")
-                  XCTAssertEqual(source.deleting(NSRange(location: 2, length: 1)).string, "AB😀")
-                  XCTAssertEqual(source.deleting(NSRange(location: NSNotFound, length: 1)).string, "AB😀")
+              private func moderationIcon() -> LoomImage {
+          """ + icon + """
+              }
+
+              func testModerationIcon() throws {
+                  let saved = System.backingScale
+                  defer { System.updateScaleFactor(saved) }
+                  for scale: CGFloat in [1, 2] {
+                      System.updateScaleFactor(scale)
+                      let asset = moderationIcon()
+                      XCTAssertEqual(asset.size, CGSize(width: 24, height: 24))
+                      let bitmap = try XCTUnwrap(asset.cgImage)
+                      let data = try XCTUnwrap(bitmap.dataProvider?.data as Data?)
+                      let edge = 2 * Int(scale)
+                      XCTAssertEqual(bitmap.width, 24 * Int(scale))
+                      XCTAssertEqual(bitmap.height, bitmap.width)
+                      for y in 0..<bitmap.height {
+                          for x in 0..<bitmap.width {
+                              let inside = x >= edge && x < bitmap.width - edge && y >= edge && y < bitmap.height - edge
+                              let offset = y * bitmap.bytesPerRow + x * 4
+                              XCTAssertEqual(data[offset + 3], inside ? 255 : 0)
+                              if inside {
+                                  XCTAssertEqual(Array(data[offset..<(offset + 3)]), [0, 0, 0])
+                              }
+                          }
+                      }
+                  }
+              }
+
+              func testServiceGlyph() throws {
+                  let saved = System.backingScale
+                  defer { System.updateScaleFactor(saved) }
+                  for scale: CGFloat in [1, 2] {
+                      System.updateScaleFactor(scale)
+                      try checkGlyph(scale)
+                  }
+              }
+
+              private func checkGlyph(_ scale: CGFloat) throws {
+          """ + shape + """
+                  XCTAssertEqual(asset.size, CGSize(width: 9, height: 9))
+                  let data = try XCTUnwrap(shape.dataProvider?.data as Data?)
+                  XCTAssertEqual(shape.width, 9 * Int(scale))
+                  XCTAssertEqual(shape.height, shape.width)
+                  var painted = 0
+                  for y in 0..<shape.height {
+                      for x in 0..<shape.width {
+                          let offset = y * shape.bytesPerRow + x * 4
+                          guard data[offset + 3] != 0 else { continue }
+                          XCTAssertEqual(data[offset + 3], 255)
+                          XCTAssertGreaterThanOrEqual(data[offset], 250)
+                          painted += 1
+                      }
+                  }
+                  XCTAssertEqual(painted, 12 * Int(scale * scale))
               }
           }
           """)
           PY
-      - name: Compile and run the isolated callers and portable tests with LoomCore
-        run: swift test --package-path packages/CheckMacCallers --jobs 3
-      - name: Check case-insensitive link traversal and skin verification
-        if: ${{ !cancelled() }}
-        run: |
-          python3 -B -m unittest discover -s tools/tests -p test_lint_deps.py -k link_chains_and_cycles -v
-          python3 -B -m unittest discover -s tools/tests -p test_agent_tools.py -k skin_gates -v
-      - name: Check the export, thumbnail and download tests on Intel macOS
-        if: ${{ !cancelled() }}
-        run: swift test --package-path packages/PlatformServices --filter 'PortalWorkspaceTests|LinuxFileThumbnailsTests|DownloadDirectoryTests'
+      - name: Check image sizes, colors and alpha
+        run: swift test --package-path packages/ThemeImageChecks --jobs 4
