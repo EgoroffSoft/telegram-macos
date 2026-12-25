@@ -1,0 +1,46 @@
+name: Check PlatformServices registry refactor
+on:
+  push:
+    branches: [codex/check-registry-3885]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm tested parent and sources
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "33c583ffe2c998f929d250f85fa18bae28fcac2d"
+          git diff --exit-code HEAD^ HEAD -- packages tools
+      - if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Build and test the package on Linux
+        if: runner.os == 'Linux'
+        run: |
+          swift --version
+          swift build --package-path packages/PlatformServices
+          swift test --package-path packages/PlatformServices
+      - name: Test real registry reads on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          swift --version
+          swift test --package-path packages/PlatformServices --scratch-path "$env:RUNNER_TEMP/ps" --build-system native --filter 'WindowsFilePanelsTests|WindowsRegistryCaptureSourceTests|WindowsCaptureDevicesTests|WindowsWorkspaceTests'
+      - name: Run full Windows suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          swift test --package-path packages/PlatformServices --scratch-path "$env:RUNNER_TEMP/ps" --build-system native --skip-build
