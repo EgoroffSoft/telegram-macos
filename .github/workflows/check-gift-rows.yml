@@ -1,0 +1,53 @@
+name: Check gift glyph rows
+on:
+  push:
+    branches: [codex/verify-gift-rows-3885]
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Confirm the tested sources
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD^)" = "b80a775ab3be0163cea8368777a60cd077333017"
+          git diff --exit-code HEAD^ HEAD -- packages
+          mkdir /tmp/before
+          git archive acd08ae842b1e46db25b482a6ba9b34093e93da3 packages/UniqueGiftRenderer | tar -x -C /tmp/before
+          swift --version
+          lscpu | head -25
+      - name: Release tests before and after
+        shell: bash
+        run: |
+          swift test -c release --package-path /tmp/before/packages/UniqueGiftRenderer
+          swift test -c release --package-path packages/UniqueGiftRenderer
+      - name: Exercise the portable fallback on a separate copy
+        shell: bash
+        run: |
+          mkdir /tmp/portable
+          cp -r packages/UniqueGiftRenderer/{Package.swift,Sources,Tests} /tmp/portable
+          sed -i 's/#if compiler(>=6.4) \&\& _endian(little)/#if false/g' /tmp/portable/Sources/UniqueGiftRenderer/UniqueGiftBackgroundRenderer.swift
+          ! grep -q '^ *#if compiler(>=6.4)' /tmp/portable/Sources/UniqueGiftRenderer/UniqueGiftBackgroundRenderer.swift
+          swift test -c release --package-path /tmp/portable
+      - name: Compare optimized drawing on the same runner
+        shell: bash
+        run: |
+          swiftc -O -whole-module-optimization -module-name GiftBench /tmp/before/packages/UniqueGiftRenderer/Sources/UniqueGiftRenderer/*.swift .github/gift-check/main.swift -o /tmp/before-render
+          swiftc -O -whole-module-optimization -module-name GiftBench packages/UniqueGiftRenderer/Sources/UniqueGiftRenderer/*.swift .github/gift-check/main.swift -o /tmp/after-render
+          for p in before after after before before after after before before after after before before after after before; do
+            /tmp/$p-render | sed "s/^/$p /" | tee -a /tmp/measurements
+          done
+          for name in card profile overlap; do
+            test "$(awk -v n=$name '$2==n {print $4}' /tmp/measurements | sort -u | wc -l)" = 1
+            for p in before after; do
+              awk -v n=$name -v p=$p '$1==p && $2==n {print $3}' /tmp/measurements | sort -n | awk -v label="$name $p" 'NR==4 {a=$1} NR==5 {print "::notice::" label " median us/frame " (a+$1)/2}'
+            done
+          done
