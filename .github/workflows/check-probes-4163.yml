@@ -1,0 +1,80 @@
+name: Check build-speed probes
+on:
+  push:
+    branches: [codex/check-probes-4163]
+permissions:
+  contents: read
+jobs:
+  probes:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the tested commit and run the tool tests
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "e05f6a1843de113e29b22ef4e41e9e59943d5638"
+          git diff --exit-code HEAD^ HEAD -- tools packages
+          python3 -B tools/build-speed/test_measure.py -v
+      - name: Check all 54 edits and run the CLI with the Swift parser
+        shell: bash
+        run: |
+          swiftc --version
+          python3 -B - <<'PY'
+          import os,sys,tempfile,subprocess
+          from pathlib import Path
+          sys.path.insert(0,"tools/build-speed")
+          import measure
+          count=0
+          with tempfile.TemporaryDirectory() as d:
+              for module,(path,anchor) in measure.PROBE_SITES.items():
+                  raw=measure.read(path).replace(b"\r\n",b"\n")
+                  for ending in (b"\n",b"\r\n"):
+                      before=raw.replace(b"\n",ending)
+                      target=os.path.join(d,Path(path).name)
+                      measure.write(target,before)
+                      for scenario in ("body","public","internal"):
+                          saved=measure.apply_edit(scenario,module,(target,anchor))
+                          edited=measure.read(target)
+                          if scenario=="body":
+                              key=anchor.encode().replace(b"\n",ending)
+                              assert edited==before.replace(key,key+ending+b"        _ = 0",1),module
+                          else:
+                              access=b"public " if scenario=="public" else b""
+                              assert edited==before+ending+access+b"let buildSpeedProbe"+module.encode()+b" = 0"+ending,module
+                          measure.write(*saved)
+                          assert measure.read(target)==before,module
+                          count+=1
+          print(count,"edits on real sources and byte-for-byte restores passed")
+          print(sys.version)
+          import json
+          from unittest.mock import patch
+          path = measure.PROBE_SITES["TelegramTheme"][0]
+          before = measure.read(path)
+          with tempfile.TemporaryDirectory() as out:
+              driver = ["swiftc", "-frontend", "-parse", path]
+              args = ["measure.py", "body", "TelegramTheme", "--runs", "3", "--engine", ".", "--dd", ".", "--out", out]
+              with patch.object(measure, "command_for", return_value=driver), patch.object(sys, "argv", args):
+                  measure.main()
+              results = [json.loads(x) for x in Path(out,"results.jsonl").read_text().splitlines()]
+              assert len(results) == 6 and all(item["status"]==0 for item in results)
+              assert measure.read(path)==before
+              print("Three CLI edit/undo pairs parsed by swiftc instead of building the app. Original file restored.")
+              with patch.object(measure, "build", side_effect=RuntimeError("test interruption")), patch.object(sys, "argv", args):
+                  try:
+                      measure.main()
+                  except RuntimeError as err:
+                      assert str(err) == "test interruption"
+                  else:
+                      raise AssertionError("Expected interruption")
+              assert measure.read(path)==before
+              print("Original file restored on interrupted measurement.")
+          PY
+          git diff --exit-code -- packages
