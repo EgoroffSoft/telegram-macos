@@ -1,0 +1,34 @@
+name: LoomPlugins on Linux
+on:
+  push:
+    branches: [codex/check-plugin-fixtures]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify the tested commit and check out the pinned Loom
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD^)" = "d1f571f78716ec1adbed1ec97283653817e34fd4"
+          git diff --exit-code HEAD^ HEAD -- packages
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 -- packages/Loom
+          swift --version
+          apt-get update -qq
+          apt-get install -y --no-install-recommends libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libssl-dev libsqlite3-dev libzstd-dev python3
+      - name: Test both suites and all other tests of the package
+        shell: bash
+        run: |
+          set -o pipefail
+          swift test --package-path packages/LoomPlugins -j 4 2>&1 | tee /tmp/plugins.log
+          for suite in PluginOverlayTests PluginOverlayProfileTests PluginSoundCacheTests PluginSoundCacheRuleTests; do
+            grep -F "Test Suite '$suite' passed" /tmp/plugins.log
+          done
